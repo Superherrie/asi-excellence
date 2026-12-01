@@ -566,6 +566,7 @@ values ('your.email@asi.co.za', 'Your Name', 'admin');</pre>
         <p class="help">Open or start any Branch Manager's monthly check-in, and set each manager's branch so their revenue metrics show on the sheet. Captured check-ins are listed below.</p>
         <div id="admin-checkins-list"></div>
         <div id="admin-sales-checkins-list"></div>
+        <div id="admin-rolekpi-checkins-list"></div>
       </div>
 
       <div class="tab-panel" id="tab-admin-exec">
@@ -5438,6 +5439,7 @@ const BM_STATUS_LABEL = { draft: "Draft", self_submitted: "Self-assessed", agree
 let bmKras = [];                 // KRAs for the track currently in view
 let bmKrasByTrack = {};          // per-track cache of active KRAs
 let bmTrack = "branch_manager";  // the check-in track currently being shown
+let bmRoleKey = null;            // role_kpi track only: which role's KPI set is loaded
 let bmCheckinState = null;       // { checkin, kras, goals, prevGoals, prevCheckin, empName, execName, mode, returnTo, track }
 let bmSelfYM = null;             // { year, month } currently shown on the self screen
 let bmSelfAppraiserId = null;    // the person's assigned reviewer
@@ -5474,24 +5476,55 @@ const CHECKIN_TRACKS = {
       ["debtors",  "Debtors on your accounts — overdue balances and actions"],
     ],
   },
+  // JD-based KPI check-in: a DIFFERENT 6-7 weighted KPI set per role (keyed by
+  // role_key in bm_kras). Covers the "middle" families (operations, projects,
+  // admin, finance, stores, SHEQ, IT, pre-sales) that fit neither the PTO/quiz
+  // track nor sales. Same weighted-KRA engine; KPIs come from the role's JD.
+  role_kpi: {
+    roles: [],                       // matched by exclusion in trackForJobRole()
+    reviewerLabel: "reviewer",
+    selfTitle: "performance KPI check-in with your reviewer",
+    sheetTitle: "Performance Check-In",
+    subjectLabel: "Employee",
+    showBranchPanel: false,
+    prework: [
+      ["highlights", "Key deliverables & highlights this period"],
+      ["challenges", "Challenges, blockers or risks"],
+      ["support",    "Support needed from your reviewer"],
+    ],
+  },
 };
 const SALES_ROLES = CHECKIN_TRACKS.sales.roles;
+// Field/technical (cabling) roles stay on PTO + Acumatica + quiz. General
+// workers/cleaners use a separate supervisor checklist (not built here). Every
+// OTHER role with a job_role gets the JD-based 'role_kpi' check-in.
+const PTO_ROLES = ["assistant", "senior_assistant_technician", "team_leader", "senior_team_leader", "draughtsman", "draughtsman_team_leader", "cad_operator", "driver"];
+const CHECKLIST_ROLES = ["general_worker", "cleaner", "cleaner_gauteng"];
 function trackForJobRole(role) {
-  for (const [t, cfg] of Object.entries(CHECKIN_TRACKS)) if (cfg.roles.includes(role)) return t;
-  return null;
+  if (!role) return null;
+  if (CHECKIN_TRACKS.branch_manager.roles.includes(role)) return "branch_manager";
+  if (CHECKIN_TRACKS.sales.roles.includes(role)) return "sales";
+  if (PTO_ROLES.includes(role) || CHECKLIST_ROLES.includes(role)) return null;
+  return "role_kpi";
 }
 function bmCfg() { return CHECKIN_TRACKS[bmTrack] || CHECKIN_TRACKS.branch_manager; }
 
 // Load (and cache) the active KRAs for a track; sets bmTrack + bmKras to it.
-async function loadBmKras(track) {
+async function loadBmKras(track, roleKey) {
   track = track || bmTrack || "branch_manager";
   bmTrack = track;
-  if (!bmKrasByTrack[track]) {
-    const { data, error } = await sb.from("bm_kras").select("*").eq("active", true).eq("track", track).order("sort_order");
+  // role_kpi has a DIFFERENT KPI set per role (keyed by role_key); other tracks
+  // have one shared set (role_key null). Cache + query accordingly.
+  bmRoleKey = (track === "role_kpi") ? (roleKey || null) : null;
+  const cacheKey = (track === "role_kpi") ? ("role_kpi::" + (bmRoleKey || "")) : track;
+  if (!bmKrasByTrack[cacheKey]) {
+    let qy = sb.from("bm_kras").select("*").eq("active", true).eq("track", track);
+    qy = (track === "role_kpi") ? qy.eq("role_key", bmRoleKey) : qy.is("role_key", null);
+    const { data, error } = await qy.order("sort_order");
     if (error) { console.error("[bm_kras]", error); return (bmKras = []); }
-    bmKrasByTrack[track] = data || [];
+    bmKrasByTrack[cacheKey] = data || [];
   }
-  bmKras = bmKrasByTrack[track];
+  bmKras = bmKrasByTrack[cacheKey];
   return bmKras;
 }
 
@@ -5540,7 +5573,7 @@ async function bmGetOrCreateCheckin(employeeId, appraiserId, year, month) {
   const existing = await bmGetCheckin(employeeId, year, month);
   if (existing) return existing;
   const { data, error } = await sb.from("bm_checkins")
-    .insert({ employee_id: employeeId, appraiser_id: appraiserId, period_year: year, period_month: month, track: bmTrack })
+    .insert({ employee_id: employeeId, appraiser_id: appraiserId, period_year: year, period_month: month, track: bmTrack, role_key: (bmTrack === "role_kpi" ? bmRoleKey : null) })
     .select().single();
   if (error) throw error;
   return data;
@@ -5581,7 +5614,7 @@ async function showBMSelf() {
   showScreen("bm-self");
   switchTab("bm-self-current");
   bmTrack = trackForJobRole(profile.job_role) || "branch_manager";
-  await loadBmKras(bmTrack);
+  await loadBmKras(bmTrack, profile.job_role);
   const cfg = bmCfg();
   const heading = document.getElementById("bm-self-heading");
   if (heading) heading.textContent = bmTrack === "branch_manager" ? "My Monthly Check-In" : "My " + cfg.sheetTitle;
@@ -5953,6 +5986,7 @@ async function loadAdminCheckins() {
       });
     });
     loadAdminSalesCheckins();
+    loadAdminRoleKpiCheckins();
   } catch (err) {
     console.error("[admin checkins]", err);
     target.innerHTML = `<div class="notice error">Could not load check-ins: ${escapeHtml(err.message || String(err))}</div>`;
@@ -6001,6 +6035,52 @@ async function loadAdminSalesCheckins() {
   }
 }
 
+// Admin roster for the JD-based role-KPI check-in track (operations, projects,
+// admin, finance, stores, SHEQ, IT, pre-sales). Reuses the same engine + openers.
+async function loadAdminRoleKpiCheckins() {
+  const target = document.getElementById("admin-rolekpi-checkins-list");
+  if (!target) return;
+  target.innerHTML = '<div class="loader"></div>';
+  try {
+    const { data: staff, error } = await sb.from("profiles")
+      .select("id, name, job_role, appraiser_id").not("job_role", "is", null).order("job_role").order("name");
+    if (error) throw error;
+    const list = (staff || []).filter(s => trackForJobRole(s.job_role) === "role_kpi");
+    if (!list.length) {
+      target.innerHTML = '<h4 style="margin:22px 0 6px;font-size:14px;color:var(--brand);">Role KPI check-ins</h4><div class="empty-state">No staff on the role-KPI track.</div>';
+      return;
+    }
+    const apprIds = [...new Set(list.map(s => s.appraiser_id).filter(Boolean))];
+    let apprName = {};
+    if (apprIds.length) { const { data: ap } = await sb.from("profiles").select("id, name").in("id", apprIds); apprName = Object.fromEntries((ap || []).map(a => [a.id, a.name])); }
+    const { year, month } = bmNowYM();
+    const ids = list.map(s => s.id);
+    let byEmp = {};
+    for (let i = 0; i < ids.length; i += 200) {
+      const { data: cks } = await sb.from("bm_checkins").select("*").in("employee_id", ids.slice(i, i + 200)).eq("period_year", year).eq("period_month", month);
+      (cks || []).forEach(c => { byEmp[c.employee_id] = c; });
+    }
+    const rows = list.map(s => {
+      const c = byEmp[s.id];
+      return `<tr>
+        <td><strong>${escapeHtml(s.name)}</strong></td>
+        <td style="color:var(--muted);">${escapeHtml(getRoleLabel(s.job_role))}</td>
+        <td>${escapeHtml(s.appraiser_id ? (apprName[s.appraiser_id] || "—") : "—")}</td>
+        <td>${c ? escapeHtml(BM_STATUS_LABEL[c.status] || c.status) : "Not started"}</td>
+        <td>${c && c.weighted_score != null ? c.weighted_score.toFixed(2) + " / 10" : "—"}</td>
+        <td style="white-space:nowrap;"><button class="primary small" data-bm="open-admin" data-emp="${s.id}" data-year="${year}" data-month="${month}" data-return="admin">${c ? "Open" : "Start"}</button></td>
+      </tr>`;
+    }).join("");
+    target.innerHTML = `
+      <h4 style="margin:22px 0 6px;font-size:14px;color:var(--brand);">Role KPI check-ins <span style="color:var(--muted);font-weight:400;">(${list.length})</span></h4>
+      <div class="notice info"><strong>This month:</strong> ${escapeHtml(bmMonthLabel(year, month))} — open or start a KPI check-in for any operations, project, admin, finance, stores, SHEQ, IT or pre-sales employee. KPIs come from each role's job description. Set their reviewer on the Users tab.</div>
+      <table class="dt"><thead><tr><th>Employee</th><th>Role</th><th>Reviewer</th><th>Status</th><th>Score</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+  } catch (err) {
+    console.error("[admin rolekpi checkins]", err);
+    target.innerHTML = `<div class="notice error">Could not load role KPI check-ins: ${escapeHtml(err.message || String(err))}</div>`;
+  }
+}
+
 /* ---- open helpers ---- */
 async function openBMExecCheckin(employeeId, year, month, returnTo) {
   showScreen("bm-checkin");
@@ -6008,7 +6088,7 @@ async function openBMExecCheckin(employeeId, year, month, returnTo) {
   body.innerHTML = '<div class="loader"></div>';
   try {
     const { data: emp } = await sb.from("profiles").select("job_role").eq("id", employeeId).maybeSingle();
-    await loadBmKras(trackForJobRole(emp && emp.job_role) || "branch_manager");
+    await loadBmKras(trackForJobRole(emp && emp.job_role) || "branch_manager", emp && emp.job_role);
     const checkin = await bmGetOrCreateCheckin(employeeId, profile.id, year, month);
     await bmRenderCheckinById(checkin.id, "exec", returnTo);
   } catch (err) {
@@ -6030,7 +6110,7 @@ async function openBMAdminCheckin(employeeId, year, month, returnTo) {
   try {
     const { data: emp } = await sb.from("profiles").select("appraiser_id, branch_code, job_role").eq("id", employeeId).maybeSingle();
     const track = trackForJobRole(emp && emp.job_role) || "branch_manager";
-    await loadBmKras(track);
+    await loadBmKras(track, emp && emp.job_role);
     const appraiserId = await bmResolveAppraiser(track === "branch_manager" ? (emp && emp.branch_code) : null, (emp && emp.appraiser_id) || profile.id);
     const checkin = await bmGetOrCreateCheckin(employeeId, appraiserId, year, month);
     await bmRenderCheckinById(checkin.id, "exec", returnTo);
@@ -6047,7 +6127,7 @@ async function bmRenderCheckinById(checkinId, mode, returnTo) {
     const { prev, goals: prevGoals } = await bmLoadReviewGoals(c.employee_id, c.period_year, c.period_month);
     const { data: emp } = await sb.from("profiles").select("name, branch_code, job_role").eq("id", c.employee_id).maybeSingle();
     const track = c.track || trackForJobRole(emp && emp.job_role) || "branch_manager";
-    const kras = await loadBmKras(track);
+    const kras = await loadBmKras(track, (c.role_key || (emp && emp.job_role)));
     const empName = emp ? emp.name : await bmProfileName(c.employee_id);
     const execName = c.appraiser_id ? await bmProfileName(c.appraiser_id) : (mode === "exec" ? profile.name : "—");
     // branch financials panel only applies to the branch-manager track
@@ -6266,6 +6346,7 @@ function renderSalesCommentary(name, snap) {
 // record at sign-off so a reopened appraisal shows the data it was rated against.
 function buildCheckinDataSnapshot(st) {
   const captured_at = new Date().toISOString();
+  if (st.track === "role_kpi") return { track: "role_kpi", captured_at };  // no live stats panel
   if (st.track === "sales") {
     const s = st.salesSnap || {}, name = st.empName;
     return { track: "sales", empName: name, captured_at, salesSnap: {
@@ -6296,6 +6377,13 @@ function renderBMCheckin(st) {
   const agreed = c.agreed_ratings || {};
   const evidence = c.evidence || {};
   const pw = c.prework || {};
+
+  if (!st.kras || !st.kras.length) {
+    document.getElementById("bm-checkin-body").innerHTML =
+      `<div class="button-row" style="justify-content:flex-start;"><button class="secondary small" data-bm="back" data-return="${escapeHtml(st.returnTo)}">← Back</button></div>`
+      + `<div class="notice error" style="margin-top:12px;">No KPIs are defined for <strong>${escapeHtml(st.empName)}</strong>'s role yet, so this check-in can't be scored. Define the role's KPI set first.</div>`;
+    return;
+  }
 
   const head = `
     <div class="button-row" style="justify-content:flex-start;">
