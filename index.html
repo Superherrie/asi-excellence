@@ -3902,15 +3902,24 @@ async function loadAdminUsers() {
     ["employee", "appraiser", "admin"].map(r =>
       `<option value="${r}"${r === current ? " selected" : ""}>${r}</option>`
     ).join("");
-  // Who can be an appraiser: anyone with app_role admin or appraiser.
+  // Who can be an appraiser: admins, appraisers (execs), AND branch managers —
+  // most staff are appraised by their branch manager (app_role 'employee',
+  // job_role 'branch_manager'), so those must be selectable. Also always include
+  // anyone already set as an appraiser, so an existing assignment never renders
+  // as "unassigned" just because they aren't a standard candidate.
+  const assignedApprIds = new Set(data.map(u => u.appraiser_id).filter(Boolean));
   const possibleAppraisers = data
-    .filter(u => u.app_role === "admin" || u.app_role === "appraiser")
+    .filter(u => u.app_role === "admin" || u.app_role === "appraiser"
+              || u.job_role === "branch_manager" || assignedApprIds.has(u.id))
     .sort((a, b) => a.name.localeCompare(b.name));
+  const apprTag = (u) => u.app_role === "admin" ? "admin"
+    : u.app_role === "appraiser" ? "appraiser"
+    : (u.job_role === "branch_manager" ? "branch manager" : u.app_role);
   const appraiserOptionsHtml = (currentId, selfId) =>
     `<option value="">— unassigned —</option>` +
     possibleAppraisers
       .filter(a => a.id !== selfId) // never assign self
-      .map(a => `<option value="${a.id}"${a.id === currentId ? " selected" : ""}>${escapeHtml(a.name)} <small>(${escapeHtml(a.app_role)})</small></option>`)
+      .map(a => `<option value="${a.id}"${a.id === currentId ? " selected" : ""}>${escapeHtml(a.name)} <small>(${escapeHtml(apprTag(a))})</small></option>`)
       .join("");
 
   target.innerHTML = `
